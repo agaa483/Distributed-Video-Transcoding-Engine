@@ -1,1 +1,102 @@
+# Distributed Video Transcoding Engine
 
+A video transcoding engine in C++20 that splits a video into segments, transcodes
+them with FFmpeg, and merges them back into one file. I'm building it to learn
+about distributed systems, concurrency, networking and operating systems.
+
+**Status:** Phase 1 of 4 is complete. The engine currently runs on one machine and
+transcodes one segment at a time. Distributed workers come next.
+
+## How it works
+
+```text
+input ─→ split ─→ segment 0 ─→ transcode ─┐
+  │            ├→ segment 1 ─→ transcode ─┼→ merge ─→ check ─→ output
+  │            └→ segment 2 ─→ transcode ─┘    ↑
+  └──────────────── original audio ────────────┘
+```
+
+- **Splitting happens at keyframes**, so no re-encoding is needed at that step.
+- **Audio is copied whole from the original**, which avoids gaps where segments join.
+- **The result is checked.** FFmpeg can lose frames at a cut without reporting an
+  error, so the engine compares frame counts and fails if they differ.
+- **The output only appears once everything has succeeded**, so a failed run never
+  leaves a broken file behind.
+
+The engine starts FFmpeg through its own subprocess runner, built on `posix_spawn`,
+pipes and `poll`. The reasons behind these choices are in
+[docs/design.md](docs/design.md).
+
+## Build
+
+You need a C++20 compiler, Git, CMake 3.20 or newer, and FFmpeg with FFprobe. On
+macOS with Homebrew:
+
+```bash
+brew install cmake ffmpeg
+```
+
+Then:
+
+```bash
+git clone https://github.com/agaa483/Distributed-Video-Transcoding-Engine.git
+cd Distributed-Video-Transcoding-Engine
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+So far this has only been tested on macOS (Apple silicon).
+
+## Use
+
+```bash
+./build/transcoder input.mp4 output.mp4
+```
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--segment-seconds N` | Approximate segment length | `10` |
+| `--codec NAME` | FFmpeg video encoder, such as `libx265` | `libx264` |
+| `--crf N` | Quality: lower is better, with larger files | `23` |
+| `--preset NAME` | Encoder speed, such as `fast` or `slow` | `medium` |
+
+It prints how long splitting, transcoding and merging took.
+
+## Test
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+The tests generate their own small videos. CMake downloads GoogleTest during the
+first build.
+
+## Project structure
+
+```text
+src/process/    runs external programs and captures their output
+src/media/      probe, transcode, split and merge videos
+src/pipeline/   runs the steps in order and checks the result
+src/main.cpp    command-line program
+tests/          one test file per component
+docs/design.md  design decisions, tradeoffs and known limits
+```
+
+## Roadmap
+
+- [x] **Phase 1:** sequential transcoding on one machine
+- [ ] **Phase 2:** a coordinator and independent workers, using gRPC, Protocol
+      Buffers and Docker
+- [ ] **Phase 3:** capacity-aware, adaptive scheduling, benchmarked against
+      round-robin
+- [ ] **Phase 4:** heartbeat-based failure detection, task reassignment, retry
+      limits and duplicate-result prevention
+
+## Known limits
+
+- Videos that cannot be split without changing their frames are rejected with an
+  error. This includes some H.265 videos and some that were trimmed without
+  re-encoding.
+- Segments are stored as MP4, so codecs that MP4 does not support, such as ProRes,
+  do not work.
+- Subtitles and additional video tracks are dropped.
