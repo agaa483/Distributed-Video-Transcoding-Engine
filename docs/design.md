@@ -158,3 +158,69 @@ prints the result.
 - Pressing Ctrl-C leaves the `transcoder-XXXXXX` folder behind, because the signal
   ends the program without running destructors. The output is not affected.
 - The check compares the number of frames, not what they look like.
+
+# Phase 2: Distributed processing
+
+**Status:** Designed, not implemented.
+
+## Overview
+
+Only the middle step of the pipeline changes. Splitting, merging and checking stay
+the same.
+
+```text
+Phase 1:  split -> transcode segments one by one        -> merge -> check
+Phase 2:  split -> workers transcode at the same time   -> merge -> check
+```
+
+- **Coordinator:** splits the video, keeps one task per segment, hands tasks out,
+  then merges and checks the result.
+- **Worker:** repeatedly asks for a task, runs `transcode` on it, and reports the
+  result.
+
+```text
+worker                          coordinator
+  |-- Register ------------------->  returns a worker ID
+  |-- RequestTask ---------------->  a task, "wait", or "all done"
+  |      (runs FFmpeg)
+  |-- ReportResult --------------->  success, or an error message
+```
+
+A task moves through these states:
+
+```text
+waiting -> running -> done
+                   -> failed
+```
+
+## Decisions
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| Workers ask for work (pull) | Coordinator sends work (push) | The coordinator does not have to connect to workers, and a busy worker simply does not ask. |
+| Segments are in a folder shared by all programs; messages carry file names | Send video data over gRPC | Much simpler. Every worker must be able to reach the folder. File transfer could be added later without changing the task manager. |
+| Round-robin: task `i` belongs to worker `i mod N` | First free worker takes the next task | This is the baseline for Phase 3. The coordinator must know the number of workers, so it waits for all of them to register first. |
+| One task at a time per worker | Several at once | FFmpeg already uses several cores, and `run_process` is not yet safe to call from several threads. |
+| One video per run | A server that is always on | Less to build, and enough for benchmarking. |
+| Protect the task list with one mutex | Lock-free structures | Requests are short and rare compared with transcoding, so contention does not matter. |
+
+## Components
+
+| # | Component | Location |
+|---|---|---|
+| 7 | Task manager: task states, round-robin, thread safety. No networking. | `src/coordinator/` |
+| 8 | Messages and coordinator service | `proto/`, `src/coordinator/` |
+| 9 | Worker program | `src/worker/` |
+| 10 | Coordinator program: split, serve, merge, check. Shares its steps with `run_pipeline`. | `src/coordinator/`, `src/pipeline/` |
+| 11 | Docker images, and running several workers together. First test on Linux. | `docker/` |
+
+## Known limits
+
+- If a worker crashes or disconnects, its task stays in `running` and the job never
+  finishes. Phase 4 adds recovery.
+- If transcoding a segment fails, the whole job fails. Phase 4 adds retries.
+- With round-robin, one slow worker delays the whole job. Phase 3 addresses this.
+- Workers on the same machine compete for its cores. For fair benchmarks, each
+  container gets a fixed number of cores.
+- Connections are not encrypted or authenticated, so they must stay on a private
+  network.
