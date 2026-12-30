@@ -10,6 +10,8 @@
 
 #include <cerrno>
 #include <chrono>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -61,18 +63,43 @@ private:
     Clock::time_point start_ = Clock::now();
 };
 
+void check_outputs(const std::filesystem::path& input,
+                   const std::vector<PipelineOutput>& outputs) {
+    if (outputs.empty()) {
+        throw std::invalid_argument("run_pipeline: no outputs");
+    }
+    std::set<std::filesystem::path> files;
+    for (const PipelineOutput& output : outputs) {
+        require_different_files(input, output.file);
+        if (output.file.parent_path() != outputs.front().file.parent_path()) {
+            throw std::invalid_argument("outputs must be in the same folder");
+        }
+        if (!files.insert(output.file).second) {  // false if it was already there
+            throw std::invalid_argument("duplicate output: " + output.file.string());
+        }
+    }
+}
+
+void check_frame_count(const std::filesystem::path& file, int expected) {
+    const int actual = count_visible_frames(file);
+    if (actual != expected) {
+        throw MediaError("frame count changed from " + std::to_string(expected) + " to " +
+                         std::to_string(actual) +
+                         "; this video cannot be split safely, so no output was written");
+    }
+}
+
 }  // namespace
 
 PipelineResult run_pipeline(const std::filesystem::path& input,
-                            const std::filesystem::path& output,
+                            const std::vector<PipelineOutput>& outputs,
                             const PipelineOptions& options) {
-    require_different_files(input, output);
+    check_outputs(input, outputs);
     probe_media(input);  // fail early if this is not a usable video
 
-    // Next to the output, so that the final rename stays on one disk.
-    const TemporaryDirectory work(std::filesystem::absolute(output).parent_path());
-    const std::filesystem::path transcoded_dir = work.path() / "transcoded";
-    std::filesystem::create_directory(transcoded_dir);
+    // Next to the outputs, so that the final renames stay on one disk.
+    const TemporaryDirectory work(
+        std::filesystem::absolute(outputs.front().file).parent_path());
 
     PipelineResult result;
     Stopwatch stopwatch;
@@ -82,30 +109,44 @@ PipelineResult run_pipeline(const std::filesystem::path& input,
     result.segment_count = segments.size();
     result.split_seconds = stopwatch.lap();
 
-    std::vector<std::filesystem::path> transcoded;
-    for (const auto& segment : segments) {
-        transcoded.push_back(transcoded_dir / segment.filename());
-        transcode(segment, transcoded.back(), options.transcode);
-        if (options.on_progress) {
-            options.on_progress(transcoded.size(), segments.size());
+    // transcoded[i] holds the segments of outputs[i], in playback order.
+    std::vector<std::vector<std::filesystem::path>> transcoded(outputs.size());
+    const std::size_t total = outputs.size() * segments.size();
+    std::size_t done = 0;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const std::filesystem::path folder = work.path() / ("output_" + std::to_string(i));
+        std::filesystem::create_directory(folder);
+        TranscodeOptions transcode_options = options.transcode;
+        transcode_options.quality = outputs[i].quality;
+
+        for (const auto& segment : segments) {
+            transcoded[i].push_back(folder / segment.filename());
+            transcode(segment, transcoded[i].back(), transcode_options);
+            ++done;
+            if (options.on_progress) {
+                options.on_progress(done, total);
+            }
         }
     }
     result.transcode_seconds = stopwatch.lap();
 
     // Merge into the temporary folder first, so a bad result is never published.
-    const std::filesystem::path merged = work.path() / ("merged" + output.extension().string());
-    merge_segments(transcoded, input, merged);
+    std::vector<std::filesystem::path> merged;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        merged.push_back(work.path() / ("merged_" + std::to_string(i) +
+                                        outputs[i].file.extension().string()));
+        merge_segments(transcoded[i], input, merged.back());
+    }
     result.merge_seconds = stopwatch.lap();
 
-    const int expected_frames = count_visible_frames(input);
-    result.frame_count = count_visible_frames(merged);
-    if (result.frame_count != expected_frames) {
-        throw MediaError("frame count changed from " + std::to_string(expected_frames) +
-                         " to " + std::to_string(result.frame_count) +
-                         "; this video cannot be split safely, so no output was written");
+    result.frame_count = count_visible_frames(input);
+    for (const auto& file : merged) {
+        check_frame_count(file, result.frame_count);
     }
 
-    std::filesystem::rename(merged, output);
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        std::filesystem::rename(merged[i], outputs[i].file);
+    }
     return result;
 }
 

@@ -1,7 +1,8 @@
 # Distributed Video Transcoding Engine
 
-A video transcoding engine in C++20 that splits a video into segments, transcodes
-them with FFmpeg, and merges them back into one file. I'm building it to learn
+A video transcoding engine in C++20 that turns one video into several qualities,
+such as 1080p, 720p, 480p and 360p, as streaming services do. It splits the video
+into segments, transcodes them with FFmpeg, and merges them back together. I'm building it to learn
 about distributed systems, concurrency, networking and operating systems.
 
 **Status:** Phase 1 of 4 is complete. The engine currently runs on one machine and
@@ -15,6 +16,9 @@ input ─→ split ─→ segment 0 ─→ transcode ─┐
   │            └→ segment 2 ─→ transcode ─┘    ↑
   └──────────────── original audio ────────────┘
 ```
+
+The video is split once. The transcode, merge and check steps are then done for each
+quality.
 
 - **Splitting happens at keyframes**, so no re-encoding is needed at that step.
 - **Audio is copied whole from the original**, which avoids gaps where segments join.
@@ -49,12 +53,22 @@ So far this has only been tested on macOS (Apple silicon).
 
 ## Use
 
+Make several qualities, written to `videos/1080p.mp4`, `videos/720p.mp4` and so on:
+
+```bash
+./build/transcoder input.mp4 videos --qualities 1080,720,480,360
+```
+
+Qualities larger than the original are skipped. To make one file at the original
+size instead:
+
 ```bash
 ./build/transcoder input.mp4 output.mp4
 ```
 
 | Option | Meaning | Default |
 |---|---|---|
+| `--qualities LIST` | Qualities to make; the output is then a folder | original size |
 | `--segment-seconds N` | Approximate segment length | `10` |
 | `--codec NAME` | FFmpeg video encoder, such as `libx265` | `libx264` |
 | `--crf N` | Quality: lower is better, with larger files | `23` |

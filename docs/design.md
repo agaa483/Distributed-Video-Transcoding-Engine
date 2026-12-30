@@ -151,8 +151,22 @@ prints the result.
 | Temporary folder next to the output | The system's temporary folder | A rename only works within one disk, and chunks can be large. |
 | Measure each step separately | Measure only the total | Later phases speed up transcoding only, so its share limits the possible speedup. |
 
+### Multiple qualities
+
+One run can produce several versions of a video, such as 1080p, 720p, 480p and
+360p, as streaming services do. The video is split once, every segment is
+transcoded at every quality, and each quality is merged separately.
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| A quality is the length of the shorter side | Always the height | Portrait videos get sensible sizes: 720p is 1280x720 or 720x1280. |
+| Skip qualities larger than the original | Enlarge the video | Enlarging makes the file bigger without adding detail. |
+| Publish all files together, after all checks pass | Publish each when ready | A failed run never leaves an incomplete set. |
+
 ### Known limits
 
+- Every quality uses the same encoder, CRF and preset.
+- Very wide videos can miss a quality: 1920x800 counts as 800p, so 1080p is skipped.
 - Rejected videos (open GOP, hidden frames) cannot be processed at all. A possible
   fix is to transcode them in one piece instead.
 - Pressing Ctrl-C leaves the `transcoder-XXXXXX` folder behind, because the signal
@@ -173,8 +187,8 @@ Phase 1:  split -> transcode segments one by one        -> merge -> check
 Phase 2:  split -> workers transcode at the same time   -> merge -> check
 ```
 
-- **Coordinator:** splits the video, keeps one task per segment, hands tasks out,
-  then merges and checks the result.
+- **Coordinator:** splits the video, keeps the task list, hands tasks out, then
+  merges and checks each quality.
 - **Worker:** repeatedly asks for a task, runs `transcode` on it, and reports the
   result.
 
@@ -186,6 +200,7 @@ worker                          coordinator
   |-- ReportResult --------------->  success, or an error message
 ```
 
+A task is **one segment at one quality**: 60 segments at 4 qualities make 240 tasks.
 A task moves through these states:
 
 ```text
@@ -200,6 +215,7 @@ waiting -> running -> done
 | Workers ask for work (pull) | Coordinator sends work (push) | The coordinator does not have to connect to workers, and a busy worker simply does not ask. |
 | Segments are in a folder shared by all programs; messages carry file names | Send video data over gRPC | Much simpler. Every worker must be able to reach the folder. File transfer could be added later without changing the task manager. |
 | Round-robin: task `i` belongs to worker `i mod N` | First free worker takes the next task | This is the baseline for Phase 3. The coordinator must know the number of workers, so it waits for all of them to register first. |
+| Order tasks by quality: all segments at 1080p, then all at 720p, and so on | Order by segment: segment 0 at every quality, then segment 1 | With 4 qualities and 4 workers, ordering by segment would give one worker every 1080p task and another every 360p task. That would make round-robin look worse than it is, and the Phase 3 comparison unfair. |
 | One task at a time per worker | Several at once | FFmpeg already uses several cores, and `run_process` is not yet safe to call from several threads. |
 | One video per run | A server that is always on | Less to build, and enough for benchmarking. |
 | Protect the task list with one mutex | Lock-free structures | Requests are short and rare compared with transcoding, so contention does not matter. |
@@ -218,7 +234,9 @@ waiting -> running -> done
 
 - If a worker crashes or disconnects, its task stays in `running` and the job never
   finishes. Phase 4 adds recovery.
-- If transcoding a segment fails, the whole job fails. Phase 4 adds retries.
+- Tasks differ a lot in length. In one measurement, a 10-second segment took 1.30 s
+  at 1080p and 0.32 s at 360p. Round-robin ignores this.
+- If a task fails, the whole job fails. Phase 4 adds retries.
 - With round-robin, one slow worker delays the whole job. Phase 3 addresses this.
 - Workers on the same machine compete for its cores. For fair benchmarks, each
   container gets a fixed number of cores.

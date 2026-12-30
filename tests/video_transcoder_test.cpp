@@ -50,3 +50,22 @@ TEST_F(VideoTranscoder, RefusesToOverwriteItsInput) {
     const auto input = make_video("in.mp4", false);
     EXPECT_THROW(transcode(input, input), std::invalid_argument);
 }
+
+TEST_F(VideoTranscoder, QualitySetsShorterSide) {
+    const auto landscape = make_video("in.mp4", false);  // 320x240
+    // Phones store portrait video sideways, with a note to rotate it.
+    const auto portrait = dir_ / "portrait.mp4";
+    transcoder::run_ffmpeg({"-display_rotation", "90", "-i",
+                            transcoder::file_argument(landscape), "-c", "copy",
+                            transcoder::file_argument(portrait)});
+
+    transcode(landscape, dir_ / "small.mp4", {.quality = 120});
+    transcode(portrait, dir_ / "small_portrait.mp4", {.quality = 120});
+
+    const auto small = transcoder::probe_media(dir_ / "small.mp4");
+    EXPECT_EQ(small.width, 160);
+    EXPECT_EQ(small.height, 120);
+    const auto small_portrait = transcoder::probe_media(dir_ / "small_portrait.mp4");
+    EXPECT_EQ(small_portrait.width, 120);
+    EXPECT_EQ(small_portrait.height, 160);
+}

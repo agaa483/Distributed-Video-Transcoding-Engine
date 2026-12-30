@@ -31,7 +31,7 @@ TEST_F(Pipeline, TranscodesWholeVideoAndCleansUp) {
         progress.emplace_back(done, total);
     };
 
-    const auto result = run_pipeline(input, output, options);
+    const auto result = run_pipeline(input, {{output}}, options);
 
     EXPECT_EQ(result.segment_count, 3u);
     EXPECT_EQ(result.frame_count, 150);
@@ -55,7 +55,7 @@ TEST_F(Pipeline, RejectsVideoThatLosesFramesWhenSplit) {
     const auto output = dir_ / "out.mp4";
     std::ofstream(output) << "previous result";
 
-    EXPECT_THROW(run_pipeline(input, output, fast_options()), MediaError);
+    EXPECT_THROW(run_pipeline(input, {{output}}, fast_options()), MediaError);
 
     EXPECT_EQ(std::filesystem::file_size(output), 15u);  // untouched
     EXPECT_EQ(files_in_dir(), 2);
@@ -68,14 +68,53 @@ TEST_F(Pipeline, RejectsVideoWithHiddenFrames) {
     transcoder::run_ffmpeg({"-ss", "1.5", "-i", transcoder::file_argument(input), "-c",
                             "copy", transcoder::file_argument(trimmed)});
 
-    EXPECT_THROW(run_pipeline(trimmed, dir_ / "out.mp4", fast_options()), MediaError);
+    EXPECT_THROW(run_pipeline(trimmed, {{dir_ / "out.mp4"}}, fast_options()), MediaError);
     EXPECT_FALSE(std::filesystem::exists(dir_ / "out.mp4"));
 }
 
 TEST_F(Pipeline, RejectsBadInput) {
-    EXPECT_THROW(run_pipeline(dir_ / "missing.mp4", dir_ / "out.mp4"), MediaError);
+    EXPECT_THROW(run_pipeline(dir_ / "missing.mp4", {{dir_ / "out.mp4"}}), MediaError);
 
     const auto input = make_video("in.mp4", false);
-    EXPECT_THROW(run_pipeline(input, input), std::invalid_argument);
-    EXPECT_THROW(run_pipeline(input, dir_ / "no_such_folder" / "out.mp4"), std::system_error);
+    EXPECT_THROW(run_pipeline(input, {{input}}), std::invalid_argument);
+    EXPECT_THROW(run_pipeline(input, {{dir_ / "no_such_folder" / "out.mp4"}}), std::system_error);
+}
+
+TEST_F(Pipeline, MakesSeveralQualitiesFromOneSplit) {
+    const auto input = make_video("in.mp4");  // 320x240
+    PipelineOptions options = fast_options();
+    std::size_t transcodes = 0;
+    options.on_progress = [&](std::size_t done, std::size_t) { transcodes = done; };
+
+    const auto result = run_pipeline(
+        input, {{dir_ / "240p.mp4", 240}, {dir_ / "120p.mp4", 120}}, options);
+
+    EXPECT_EQ(result.segment_count, 3u);
+    EXPECT_EQ(transcodes, 6u);  // 3 segments x 2 qualities
+    EXPECT_EQ(transcoder::probe_media(dir_ / "240p.mp4").width, 320);
+    EXPECT_EQ(transcoder::probe_media(dir_ / "120p.mp4").width, 160);
+    for (const char* name : {"240p.mp4", "120p.mp4"}) {
+        EXPECT_EQ(count_frames(dir_ / name), 150);
+        EXPECT_TRUE(has_audio(dir_ / name));
+    }
+}
+
+TEST_F(Pipeline, PublishesNothingIfOneQualityFails) {
+    const auto input = make_video("in.mp4", false);
+
+    // The encoder rejects odd sizes, so the second output fails.
+    EXPECT_THROW(run_pipeline(input, {{dir_ / "good.mp4", 120}, {dir_ / "bad.mp4", 121}},
+                              fast_options()),
+                 MediaError);
+
+    EXPECT_EQ(files_in_dir(), 1);  // only in.mp4
+}
+
+TEST_F(Pipeline, RejectsConflictingOutputs) {
+    const auto input = make_video("in.mp4", false);
+    EXPECT_THROW(run_pipeline(input, {}), std::invalid_argument);
+    EXPECT_THROW(run_pipeline(input, {{dir_ / "a.mp4", 240}, {dir_ / "a.mp4", 120}}),
+                 std::invalid_argument);
+    EXPECT_THROW(run_pipeline(input, {{dir_ / "a.mp4", 240}, {dir_ / "sub" / "b.mp4", 120}}),
+                 std::invalid_argument);
 }
