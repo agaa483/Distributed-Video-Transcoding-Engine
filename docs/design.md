@@ -7,8 +7,36 @@ Records what was decided and why. Each component is marked **Proposed** or
 
 ### Phase 1 data flow
 
+One program does everything. This example is a 30-second video cut into 3 segments
+(c0, c1, c2) at 2 qualities, which makes 3 x 2 = 6 transcodes:
+
 ```text
-input video -> probe -> split into segments -> transcode each in order -> merge -> output video
+              movie.mp4
+                  │
+                  ▼
+           ┌─────────────┐
+           │    SPLIT    │
+           └──────┬──────┘
+                  ▼
+            c0   c1   c2
+                  │
+                  ▼
+           ┌─────────────┐
+           │  TRANSCODE  │   one at a time
+           │             │
+           │ 1. c0 720p  │
+           │ 2. c1 720p  │
+           │ 3. c2 720p  │
+           │ 4. c0 360p  │
+           │ 5. c1 360p  │
+           │ 6. c2 360p  │
+           └──────┬──────┘
+                  ▼
+           ┌─────────────┐
+           │    MERGE    │   once per quality, then check the frame count
+           └──┬───────┬──┘
+              ▼       ▼
+        720p.mp4     360p.mp4
 ```
 
 ### Why split the video in Phase 1?
@@ -182,10 +210,62 @@ transcoded at every quality, and each quality is merged separately.
 Only the middle step of the pipeline changes. Splitting, merging and checking stay
 the same.
 
+The same example as in Phase 1, with 2 workers:
+
 ```text
-Phase 1:  split -> transcode segments one by one        -> merge -> check
-Phase 2:  split -> workers transcode at the same time   -> merge -> check
+              movie.mp4
+                  │
+                  ▼
+           ┌─────────────┐
+           │    SPLIT    │  coordinator
+           └──────┬──────┘
+                  ▼
+           ┌─────────────┐
+           │  TASK LIST  │  coordinator
+           └──┬───────┬──┘
+              │       │
+              ▼       ▼
+       ┌──────────┐ ┌──────────┐
+       │ WORKER A │ │ WORKER B │   at the same time
+       │          │ │          │
+       │ c0 720p  │ │ c1 720p  │
+       │ c2 720p  │ │ c0 360p  │
+       │ c1 360p  │ │ c2 360p  │
+       └──────┬───┘ └───┬──────┘
+              │         │
+              ▼         ▼
+           ┌─────────────┐
+           │    MERGE    │  coordinator, then check the frame count
+           └──┬───────┬──┘
+              ▼       ▼
+        720p.mp4     360p.mp4
 ```
+
+The 6 transcodes are the same, but two workers share them. In the ideal case, where
+each worker has its own CPU cores:
+
+```text
+Phase 1:   [c0 720][c1 720][c2 720][c0 360][c1 360][c2 360]
+
+Phase 2 A: [c0 720][c2 720][c1 360]
+        B: [c1 720][c0 360][c2 360]
+```
+
+The task list is how the coordinator knows who is doing what. Partway through, it
+looks like this:
+
+```text
+ task      worker   state
+─────────────────────────────
+ c0 720p     A      done
+ c1 720p     B      done
+ c2 720p     A      running
+ c0 360p     B      running
+ c1 360p     A      waiting
+ c2 360p     B      waiting
+```
+
+When every task is done, the coordinator merges. The two roles are:
 
 - **Coordinator:** splits the video, keeps the task list, hands tasks out, then
   merges and checks each quality.
