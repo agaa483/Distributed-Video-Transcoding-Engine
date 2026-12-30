@@ -1,7 +1,7 @@
 # Design Notes
 
-Records what was decided and why. Each component is marked **Proposed** or
-**Implemented**.
+How each part works, what was decided and why. Every component has the same sections:
+what it's for, a chart, an example, the decisions, and what can go wrong.
 
 ## Architecture
 
@@ -65,26 +65,62 @@ without including the pipeline.
 ## Component 1: Subprocess runner
 
 **Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/process/process_runner`
 
-### Problem
+### What it's for
 
-FFmpeg and FFprobe are separate programs. We need to start them, pass arguments
-safely, capture their output, and distinguish three outcomes: could not start,
-exited with a status code, or was killed by a signal. Phase 4 retry logic will
-depend on that distinction.
+FFmpeg and FFprobe are separate programs. `run_process` starts one, waits for it to
+end, and returns what it printed and how it ended. Every other component uses it.
 
-### Interface
+### Chart
 
-```cpp
-ProcessResult run_process(const std::vector<std::string>& args);
+```text
+   our program                               child process (FFmpeg)
+        │
+ 1. pipe() x 2      create the stdout and stderr pipes
+        │
+ 2. posix_spawnp ──────────────────────────→ starts
+        │                                       │
+ 3. poll() + read() ←──── stdout pipe ───── normal output
+        │           ←──── stderr pipe ───── logs and errors
+        │                                       │
+ 4. waitpid() ←────────── exit status ───── ends
+        │
+        ▼
+  ProcessResult
 ```
 
-### Steps
+A pipe is a buffer in the operating system with a limited size. When it is full, the
+program writing to it stops until someone reads. That is why step 3 has to watch both
+pipes at once:
 
-1. Create one pipe for stdout and one for stderr.
-2. Start the child with `posix_spawnp`, with stdin connected to `/dev/null`.
-3. Read both pipes using `poll()` until both close.
-4. Call `waitpid()` to collect the exit status and clean up the child.
+```text
+ Reading stdout first, then stderr (wrong):
+
+   we wait for stdout to finish ──────→ FFmpeg cannot finish: it is stuck
+              ▲                         writing to the full stderr pipe
+              │                                      │
+              └──────── nobody empties stderr ←──────┘        deadlock
+```
+
+### Example
+
+```text
+run_process({"sh", "-c", "echo hello; echo oops >&2; exit 3"})
+
+  exit_code    3
+  term_signal  (empty)
+  stdout_text  "hello\n"
+  stderr_text  "oops\n"
+```
+
+There are three ways it can end, and the caller can tell them apart:
+
+```text
+                    ┌─ could not start ──→ throws std::system_error
+ run_process(args) ─┼─ exited ───────────→ exit_code is set
+                    └─ killed by signal ─→ term_signal is set
+```
 
 ### Decisions
 
@@ -93,113 +129,354 @@ ProcessResult run_process(const std::vector<std::string>& args);
 | Run the FFmpeg program | Link FFmpeg's libraries | Simpler, and an FFmpeg crash cannot take down our process. Costs process startup time and some control. |
 | Pass an argument list | `system()` or `popen()` | Those use a shell, so special characters in a filename could run as a command. |
 | `posix_spawnp` | `fork` + `exec` | Safer in a multithreaded program, and reports startup errors directly. |
-| `poll()` both pipes | Read stdout, then stderr | Reading one at a time can deadlock if the child fills the other pipe. |
+| `poll()` both pipes | Read stdout, then stderr | Avoids the deadlock shown above. |
 | Give the child an empty stdin | Inherit ours | FFmpeg reads keyboard commands from stdin, so it could consume terminal input or wait for an answer. |
-| Throw if the child cannot start; return a non-zero exit as data | Throw for both | A failed transcode is an expected result for the caller to handle. |
+| Throw if the child cannot start; return a non-zero exit as data | Throw for both | A failed transcode is an expected result for the caller to handle. Phase 4 retries depend on this. |
 
-### Tests
+### What can go wrong
 
-Using GoogleTest, downloaded by CMake: normal output, non-zero exit, missing
-program, empty arguments, death by signal, arguments containing spaces and shell
-characters, output large enough to fill a pipe, empty stdin, and leaked file
-descriptors. Each test has a 10-second timeout, so a deadlock fails instead of
-hanging.
-
-### Known limits
-
-- No timeout or cancellation: a child that never ends blocks the caller. To be
-  added when a later component needs it.
+- A child that never ends blocks the caller. There is no timeout or cancellation yet.
 - All output is held in memory. Fine for logs, not for video data.
 - Calling `run_process` from several threads at once is not safe yet. Another
   thread could start a child between `pipe()` and `fcntl()`; that child would
   inherit the pipe and could delay end of file. Fix this before running jobs
   concurrently in one process.
 
-## Components 2-5: Media operations
+### Tests
+
+Normal output, non-zero exit, missing program, empty arguments, death by signal,
+arguments containing spaces and shell characters, output large enough to fill a pipe,
+empty stdin, and leaked file descriptors. Each test has a 10-second timeout, so a
+deadlock fails instead of hanging.
+
+<!-- In my own words (component 1): -->
+
+## Component 2: Media probe
 
 **Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/media/media_probe`
 
-| Component | Function | Job |
-|---|---|---|
-| 2. Probe | `probe_media` | Read duration, codec and size with FFprobe |
-| 3. Transcoder | `transcode` | Re-encode one video |
-| 4. Segmenter | `split_video` | Cut a video into chunks at keyframes |
-| 5. Merger | `merge_segments` | Join chunks and add the original audio |
+### What it's for
 
-`ffmpeg_command` holds what they share: running FFmpeg, turning failures into a
-`MediaError`, and writing output safely.
+Answers questions about a video before we work on it. `probe_media` returns its
+length, codec and size. `count_visible_frames` counts its frames, which the pipeline
+uses to check that none were lost.
+
+### Chart
+
+```text
+ movie.mp4 ──→ ffprobe ──→ text ──→ parse ──→ MediaInfo
+               (run by               split each
+               run_process)          line at "="
+```
+
+### Example
+
+FFprobe prints text, and we turn it into a struct:
+
+```text
+ codec_name=h264              MediaInfo
+ width=1280                     video_codec       "h264"
+ height=720            ──→      width             1280
+ duration=30.000000             height            720
+                                duration_seconds  30.0
+```
+
+To count frames, FFprobe prints one line of flags per frame. Frames marked `D`
+(discard) are stored in the file but never shown, so they are skipped:
+
+```text
+ K__   keyframe            counted
+ ___   normal frame        counted
+ _D_   hidden frame        skipped
+```
 
 ### Decisions
 
 | Decision | Alternative | Reason |
 |---|---|---|
 | Read FFprobe's `key=value` output | JSON | No JSON library needed for four values. |
-| Write to `name.partial.ext`, then rename | Write directly to the output | A crash never leaves a broken file that looks finished. |
-| Cut by copying, at keyframes | Re-encode while splitting | Fast and lossless. Chunk lengths depend on where the keyframes are. |
-| Chunks contain video only; the merger copies audio from the original | Put audio in every chunk | Encoding audio in pieces can add gaps or clicks at the joins. Workers also receive less data. The audio codec cannot be changed. |
-| Join by copying | Re-encode while merging | Fast and lossless, but every chunk must use the same encoder settings. |
-| Throw if a chunk is missing | Skip it | A gap must never go unnoticed. |
+| Count frames from FFprobe's packet flags | Decode and count every frame | Same counts on 11 test videos, and much faster because nothing is decoded. |
 
-### Known limits
+### What can go wrong
+
+- A missing file, a file that is not a video, or one with only audio throws
+  `MediaError`.
+- A video that does not state its duration is rejected.
+
+<!-- In my own words (component 2): -->
+
+## Component 3: Transcoder
+
+**Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/media/video_transcoder`, `src/media/ffmpeg_command`
+
+### What it's for
+
+Converts one video file: decodes it and compresses it again with the codec, quality
+and size we ask for. This is the slow step, and the one Phase 2 workers will run.
+
+### Chart
+
+```text
+                     FFmpeg
+          ┌───────────────────────────┐
+ input ──→│ decode → resize → encode  │──→ out.partial.mp4
+          └───────────────────────────┘          │
+                                         ┌───────┴────────┐
+                                     succeeded          failed
+                                         │                │
+                                         ▼                ▼
+                                 rename to out.mp4    delete it
+```
+
+Because of the rename, `out.mp4` is either complete or absent. It is never
+half-written, even if FFmpeg crashes.
+
+### Example
+
+```text
+transcode("in.mp4", "out.mp4", {.video_codec = "libx264", .crf = 23, .quality = 360})
+
+  quality = length of the shorter side
+
+  landscape  1280 x 720  ──→  640 x 360
+  portrait   720 x 1280  ──→  360 x 640
+```
+
+### Decisions
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| Write to `name.partial.ext`, then rename | Write directly to the output | A crash never leaves a broken file that looks finished. |
+| A quality is the length of the shorter side | Always the height | Portrait videos get sensible sizes: 720p is 1280x720 or 720x1280. |
+| Copy audio unchanged | Re-encode it | Faster and lossless. The audio codec cannot be changed. |
+
+### What can go wrong
+
+- If FFmpeg fails, for example because of an unknown codec, `transcode` throws
+  `MediaError` with FFmpeg's message. An existing output file is left alone.
+- Using the same file as input and output is refused.
+- The quality must be an even number, because most encoders need even sizes.
+
+<!-- In my own words (component 3): -->
+
+## Component 4: Segmenter
+
+**Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/media/segmenter`
+
+### What it's for
+
+Cuts a video into segments that can be transcoded independently. Without this step
+there would be nothing to share between workers.
+
+### Chart
+
+A video can only be cut cleanly at a **keyframe** (K). A keyframe is a complete
+picture. The frames after it mostly store what changed, so they need it to be
+decoded:
+
+```text
+ K . . . . K . . . . K . . . . K . . . .
+ └────┬────┘
+      these frames need the K before them
+
+ cut at a K:      | K . . . . K . . . . |     every frame can be decoded
+ cut elsewhere:   | . . . K . . . . K . |     the first frames cannot
+```
+
+### Example
+
+A 30-second video with a keyframe every 2 seconds, asking for 7-second segments. Each
+cut waits for the first keyframe at or after 7, 14, 21 and 28 seconds:
+
+```text
+ asked for:         7      14      21      28
+ cut at:             8     14       22     28
+
+ 0                   8     14       22     28  30
+ ├─── segment 0 ─────┼─ 1 ─┼── 2 ───┼─ 3 ──┼ 4 ┤
+         8 s           6 s     8 s     6 s   2 s
+```
+
+### Decisions
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| Cut by copying, at keyframes | Re-encode while splitting | Fast and lossless. Segment lengths depend on where the keyframes are. |
+| Segments contain video only | Put audio in every segment | Encoding audio in pieces can add gaps or clicks at the joins. Workers also read less data. |
+| Accept keyframes up to 50 ms early | Exact comparison | FFmpeg could skip a keyframe exactly on the boundary, making the segment too long. |
+
+### What can go wrong
 
 - **Open-GOP video can lose frames.** In some videos, frames just after a keyframe
-  also depend on frames before it. Cutting there makes them undecodable. In a
-  20-second H.265 test, 5 of 600 frames were lost without any error, and the
-  video after that cut played about 0.17 s early. The pipeline
-  detects this and fails.
+  also depend on frames before it, so cutting there makes them undecodable. In a
+  20-second H.265 test, 5 of 600 frames were lost without any error, and the video
+  after that cut played about 0.17 s early. The pipeline detects this and fails.
+
+  ```text
+   normal:    . . . | K . . .       after the cut, everything needed is there
+   open GOP:  . . . | K b b .       b also needs a frame from before the cut
+                  ▲     │ │
+                  └─────┴─┘
+  ```
+
 - **Videos trimmed without re-encoding** keep the removed frames, marked hidden.
   Splitting makes them visible again. The pipeline detects this and fails too.
-- Chunks are MP4 files, so codecs MP4 cannot hold (such as ProRes) fail with an error.
-- A video with few keyframes gives few chunks, which limits parallelism in Phase 2.
+- Segments are MP4 files, so codecs MP4 cannot hold (such as ProRes) fail with an
+  error.
+- A video with few keyframes gives few segments, which limits parallelism in Phase 2.
+
+<!-- In my own words (component 4): -->
+
+## Component 5: Merger
+
+**Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/media/merger`
+
+### What it's for
+
+Joins transcoded segments back into one video, in order, and adds the audio from the
+original file.
+
+### Chart
+
+```text
+ segment 0 ─┐
+ segment 1 ─┼──→ joined video ─┐
+ segment 2 ─┘                  ├──→ output.mp4
+                               │
+ original  ──→ audio only ─────┘
+```
+
+Nothing is encoded again. The compressed data is copied, so this step is fast and
+loses no quality.
+
+### Example
+
+FFmpeg reads the order from a small text file that we write and then delete:
+
+```text
+ output.mp4.segments.txt
+
+   file '/videos/work/segment_000000.mp4'
+   file '/videos/work/segment_000001.mp4'
+   file '/videos/work/segment_000002.mp4'
+```
+
+### Decisions
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| Join by copying | Re-encode while merging | Fast and lossless, but every segment must use the same encoder settings. |
+| Take the audio from the original | Join audio from the segments | The audio was never cut, so there are no gaps or clicks. |
+| Throw if a segment is missing | Skip it | A gap must never go unnoticed. |
+
+### What can go wrong
+
 - Subtitles and extra video tracks are dropped.
 - If audio and video start at different times in the original, that offset is lost.
 
 ### Checked by hand
 
-Split, transcode and merge kept every frame, with matching timestamps, for a
-5-minute 29.97 fps video (150 chunks), a variable frame rate video, and MPEG-TS
-and MKV inputs. A VP9 WebM also worked, but had only one chunk. All were
-generated test videos, not real recordings.
+Components 4, 3 and 5 in a row kept every frame, with matching timestamps, for a
+5-minute 29.97 fps video (150 segments), a variable frame rate video, and MPEG-TS and
+MKV inputs. A VP9 WebM also worked, but had only one segment. All were generated test
+videos, not real recordings.
+
+<!-- In my own words (component 5): -->
 
 ## Component 6: Pipeline and CLI
 
 **Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/pipeline/pipeline`, `src/main.cpp`
 
-`run_pipeline` connects components 2-5: probe, split, transcode each chunk in
-order, merge, check, publish. `main.cpp` only reads the command line, calls it and
-prints the result.
+### What it's for
+
+Runs components 2-5 in the right order, for every quality, and checks the result.
+`main.cpp` only reads the command line, calls `run_pipeline` and prints the result.
+
+One run can produce several versions of a video, such as 1080p, 720p, 480p and 360p,
+as streaming services do.
+
+### Chart
+
+```text
+ probe        is this a usable video?
+   │
+ split        once
+   │
+ transcode    for each quality:
+   │              for each segment:
+   │                  transcode(segment, quality)
+   │
+ merge        once per quality
+   │
+ check        same number of frames as the original?
+   │
+   ├─ yes ──→ move all files into place
+   │
+   └─ no ───→ error, and no output is written
+```
+
+Everything happens in a temporary folder, which is deleted at the end, even if a step
+fails:
+
+```text
+ videos/
+ ├── transcoder-XXXXXX/         temporary
+ │   ├── source/                segments from the split
+ │   ├── output_0/              the same segments at 720p
+ │   ├── output_1/              the same segments at 360p
+ │   ├── merged_0.mp4  ──┐
+ │   └── merged_1.mp4  ──┼─┐
+ ├── 720p.mp4  ←─────────┘ │    moved here only after every check passes
+ └── 360p.mp4  ←───────────┘
+```
+
+### Example
+
+```text
+$ ./build/transcoder movie.mp4 videos --qualities 1080,720,360
+
+Skipping 1080p: the original is only 720p
+Transcoded 1/6                              3 segments x 2 qualities
+...
+Transcoded 6/6
+Wrote videos/720p.mp4
+Wrote videos/360p.mp4
+900 frames, 3 segments
+Split:     0.0241139 s
+Transcode: 2.68424 s
+Merge:     0.0740292 s
+```
+
+This was one run on a generated 30-second video, not a benchmark. Almost all of the
+time is spent transcoding, which is the part Phase 2 shares between workers.
 
 ### Decisions
 
 | Decision | Alternative | Reason |
 |---|---|---|
 | Fail if the number of visible frames changes | Trust FFmpeg's exit code | FFmpeg reports success even when splitting lost frames. |
-| Count frames from FFprobe's packet flags, skipping hidden ones | Decode and count every frame | Same counts on 11 test videos, and much faster because nothing is decoded. |
 | Merge in the temporary folder, check, then rename | Merge directly to the output | A bad result never replaces a good file. |
-| Temporary folder next to the output | The system's temporary folder | A rename only works within one disk, and chunks can be large. |
+| Temporary folder next to the output | The system's temporary folder | A rename only works within one disk, and segments can be large. |
+| Publish all files together, after all checks pass | Publish each when ready | A failed run does not leave an incomplete set. |
+| Skip qualities larger than the original | Enlarge the video | Enlarging makes the file bigger without adding detail. |
 | Measure each step separately | Measure only the total | Later phases speed up transcoding only, so its share limits the possible speedup. |
 
-### Multiple qualities
+### What can go wrong
 
-One run can produce several versions of a video, such as 1080p, 720p, 480p and
-360p, as streaming services do. The video is split once, every segment is
-transcoded at every quality, and each quality is merged separately.
-
-| Decision | Alternative | Reason |
-|---|---|---|
-| A quality is the length of the shorter side | Always the height | Portrait videos get sensible sizes: 720p is 1280x720 or 720x1280. |
-| Skip qualities larger than the original | Enlarge the video | Enlarging makes the file bigger without adding detail. |
-| Publish all files together, after all checks pass | Publish each when ready | A failed run never leaves an incomplete set. |
-
-### Known limits
-
-- Every quality uses the same encoder, CRF and preset.
-- Very wide videos can miss a quality: 1920x800 counts as 800p, so 1080p is skipped.
 - Rejected videos (open GOP, hidden frames) cannot be processed at all. A possible
   fix is to transcode them in one piece instead.
+- Every quality uses the same encoder, CRF and preset.
+- Very wide videos can miss a quality: 1920x800 counts as 800p, so 1080p is skipped.
 - Pressing Ctrl-C leaves the `transcoder-XXXXXX` folder behind, because the signal
   ends the program without running destructors. The output is not affected.
 - The check compares the number of frames, not what they look like.
+
+<!-- In my own words (component 6): -->
 
 # Phase 2: Distributed processing
 
