@@ -7,7 +7,8 @@ about distributed systems, concurrency, networking and operating systems.
 
 **Status:** Phase 1 of 4 is complete, and Phase 2 is in progress. The engine currently
 runs on one machine and transcodes one segment at a time. The coordinator's task list
-and network service are built; the workers come next.
+and network service and the worker program are built; the coordinator program that
+connects them comes next.
 
 ## How it works
 
@@ -95,6 +96,7 @@ src/media/        probe, transcode, split and merge videos
 src/pipeline/     runs the steps in order and checks the result
 src/main.cpp      command-line program
 src/coordinator/  task list and network service for Phase 2 (in progress)
+src/worker/       program that transcodes segments for the coordinator
 proto/            messages between the coordinator and the workers
 tests/            one test file per component
 docs/design.md    how each part works, with diagrams, decisions and known limits

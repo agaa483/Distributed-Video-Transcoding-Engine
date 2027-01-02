@@ -55,6 +55,15 @@ add_library(coordinator_service src/coordinator/coordinator_service.cpp)
 target_compile_options(coordinator_service PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(coordinator_service PUBLIC transcoder_core coordinator_proto)
 
+# The worker.
+add_library(worker_loop src/worker/worker.cpp)
+target_compile_options(worker_loop PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(worker_loop PUBLIC transcoder_core PRIVATE coordinator_proto)
+
+add_executable(worker src/worker/main.cpp)
+target_compile_options(worker PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(worker PRIVATE worker_loop)
+
 # The command-line program.
 add_executable(transcoder src/main.cpp)
 target_compile_options(transcoder PRIVATE -Wall -Wextra -Wpedantic)
@@ -93,7 +102,12 @@ if(BUILD_TESTING)
   add_component_test(coordinator_service_test 30)
   target_link_libraries(coordinator_service_test PRIVATE coordinator_service)
 
-  # This test runs the real program, so it needs to know where it is.
+  # These tests run the real programs, so they need to know where those are.
+  add_component_test(worker_test 60)
+  target_link_libraries(worker_test PRIVATE worker_loop coordinator_service)
+  target_compile_definitions(worker_test PRIVATE WORKER_PATH="$<TARGET_FILE:worker>")
+  add_dependencies(worker_test worker)
+
   add_component_test(cli_test 60)
   target_compile_definitions(cli_test PRIVATE TRANSCODER_PATH="$<TARGET_FILE:transcoder>")
   add_dependencies(cli_test transcoder)

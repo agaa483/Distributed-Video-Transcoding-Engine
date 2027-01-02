@@ -1,5 +1,7 @@
 #include "coordinator/coordinator_service.hpp"
 
+#include "test_server.hpp"
+
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
@@ -13,9 +15,7 @@
 
 namespace {
 
-using transcoder::CoordinatorService;
 using transcoder::TaskManager;
-using transcoder::TranscodeOptions;
 namespace rpc = transcoder::rpc;
 
 // The worker's side of the connection, reduced to the three calls.
@@ -59,29 +59,6 @@ private:
     }
 
     std::unique_ptr<rpc::Coordinator::Stub> stub_;
-};
-
-// A real server on this computer, on a free port picked by the operating system.
-class TestServer {
-public:
-    explicit TestServer(TaskManager& tasks, TranscodeOptions options = {})
-        : service_(tasks, std::move(options)) {
-        int port = 0;
-        grpc::ServerBuilder builder;
-        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-        builder.RegisterService(&service_);
-        server_ = builder.BuildAndStart();
-        address_ = "127.0.0.1:" + std::to_string(port);
-    }
-
-    ~TestServer() { server_->Shutdown(); }
-
-    const std::string& address() const { return address_; }
-
-private:
-    CoordinatorService service_;
-    std::unique_ptr<grpc::Server> server_;
-    std::string address_;
 };
 
 TEST(CoordinatorService, HandsOutTasksOnceAllWorkersHaveRegistered) {
@@ -168,9 +145,10 @@ TEST(CoordinatorService, PassesFailureToCoordinatorAndStopsWorkers) {
     rpc::RequestTaskReply reply;
     ASSERT_TRUE(client.request_task(0, reply).ok());
 
-    ASSERT_TRUE(client.report(0, 0, "ffmpeg failed").ok());
+    const std::string error = "ffmpeg failed: \xff";  // not valid UTF-8
+    ASSERT_TRUE(client.report(0, 0, error).ok());
 
-    EXPECT_EQ(tasks.wait_until_finished(), "ffmpeg failed");
+    EXPECT_EQ(tasks.wait_until_finished(), error);
     ASSERT_TRUE(client.request_task(0, reply).ok());
     EXPECT_TRUE(reply.has_finished());
 }

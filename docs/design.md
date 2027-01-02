@@ -480,8 +480,7 @@ time is spent transcoding, which is the part Phase 2 shares between workers.
 
 # Phase 2: Distributed processing
 
-**Status:** In progress. Components 7 and 8 are implemented, 9 is designed, and 10 and
-11 are planned.
+**Status:** In progress. Components 7-9 are implemented; 10 and 11 are planned.
 
 ## Overview
 
@@ -844,7 +843,7 @@ task and reports when it's done, and component 8 reads or updates the list for i
 
 ## Component 9: Worker program
 
-**Status:** Designed, not implemented.
+**Status:** Implemented. Tested on macOS, not yet on Linux.
 **Code:** `src/worker/`
 
 ### What it's for
@@ -918,12 +917,25 @@ How one task message becomes a transcode, for a worker started with
  preset       medium
 ```
 
-Starting two workers, each in its own terminal (planned):
+Starting two workers, each in its own terminal:
 
 ```text
  ./build/worker --coordinator localhost:50051 --shared-dir /videos/work
  ./build/worker --coordinator localhost:50051 --shared-dir /videos/work
 ```
+
+Real output for a 30-second video (3 segments) at 720p and 360p:
+
+```text
+ Registered as worker 0                   Registered as worker 1
+ Task 0: 720p/segment_000000.mp4 done     Task 1: 720p/segment_000001.mp4 done
+ Task 2: 720p/segment_000002.mp4 done     Task 3: 360p/segment_000000.mp4 done
+ Task 4: 360p/segment_000001.mp4 done     Task 5: 360p/segment_000002.mp4 done
+ Nothing left to do                       Nothing left to do
+```
+
+After merging, both qualities had all 900 frames of the original. The coordinator was a
+small test program, because component 10 does not exist yet.
 
 ### Decisions
 
@@ -934,15 +946,31 @@ Starting two workers, each in its own terminal (planned):
 | A failed transcode is reported, and the worker keeps running | Exit on failure | The video is the problem, not the worker. The coordinator decides what happens next. |
 | Wait up to 30 seconds for the coordinator at the start | Exit at once | Workers can be started first, and with Docker everything starts at about the same time. |
 | Exit if the connection is lost later | Try again | Repeating a lost `RequestTask` could leave a task marked as running that no worker has. Safe retries need Phase 4. |
+| Check the shared folder before registering | Let the transcodes fail | One clear message, instead of an FFmpeg error for every task. |
+| Send error messages as raw bytes, shortened to 4,000 characters | Send them as text | Protocol Buffers rejects text that is not valid UTF-8, and FFmpeg's output might not be. The report itself would be lost. |
 | Keep the loop separate from `main` | Everything in `main.cpp` | The loop can be tested without starting a program. |
 
 ### What can go wrong
 
 - If a worker crashes or loses its connection, its task stays in `running` and the job
-  never finishes. Phase 4 adds recovery.
-- If the shared folder is wrong or missing, every transcode fails. The error is
-  reported, and the job stops.
+  never finishes. Phase 4 adds recovery. Confirmed by killing one of two workers
+  during a task:
+
+  ```text
+   worker 0   task 0 running ──→ killed
+   worker 1   tasks 1, 3, 5 done ──→ "nothing left to do"
+   coordinator                  ──→ waits forever for tasks 0, 2 and 4
+  ```
+
+- If the shared folder exists but is the wrong one, the first transcode fails. The
+  error is reported, and the job stops.
 - If FFmpeg hangs, the worker hangs with it, because `run_process` has no timeout.
 - A worker on a slow computer holds up its own tasks. Phase 3 addresses this.
+
+### Tests
+
+Real segments converted over the network, a broken segment, a coordinator that starts
+late, never starts, or disappears, a missing shared folder, wrong usage, and two worker
+programs running at the same time.
 
 <!-- In my own words (component 9): -->
