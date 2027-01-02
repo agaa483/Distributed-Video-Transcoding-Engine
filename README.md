@@ -5,8 +5,9 @@ such as 1080p, 720p, 480p and 360p, as streaming services do. It splits the vide
 into segments, transcodes them with FFmpeg, and merges them back together. I'm building it to learn
 about distributed systems, concurrency, networking and operating systems.
 
-**Status:** Phase 1 of 4 is complete. The engine currently runs on one machine and
-transcodes one segment at a time. Distributed workers come next.
+**Status:** Phase 1 of 4 is complete, and Phase 2 is in progress. The engine currently
+runs on one machine and transcodes one segment at a time. The coordinator's task list
+and network service are built; the workers come next.
 
 ## How it works
 
@@ -33,11 +34,12 @@ pipes and `poll`. The reasons behind these choices are in
 
 ## Build
 
-You need a C++20 compiler, Git, CMake 3.20 or newer, and FFmpeg with FFprobe. On
+You need a C++20 compiler, Git, CMake 3.20 or newer, FFmpeg with FFprobe, and gRPC
+with Protocol Buffers. On
 macOS with Homebrew:
 
 ```bash
-brew install cmake ffmpeg
+brew install cmake ffmpeg grpc
 ```
 
 Then:
@@ -88,12 +90,14 @@ first build.
 ## Project structure
 
 ```text
-src/process/    runs external programs and captures their output
-src/media/      probe, transcode, split and merge videos
-src/pipeline/   runs the steps in order and checks the result
-src/main.cpp    command-line program
-tests/          one test file per component
-docs/design.md  design decisions, tradeoffs and known limits
+src/process/      runs external programs and captures their output
+src/media/        probe, transcode, split and merge videos
+src/pipeline/     runs the steps in order and checks the result
+src/main.cpp      command-line program
+src/coordinator/  task list and network service for Phase 2 (in progress)
+proto/            messages between the coordinator and the workers
+tests/            one test file per component
+docs/design.md    how each part works, with diagrams, decisions and known limits
 ```
 
 ## Roadmap

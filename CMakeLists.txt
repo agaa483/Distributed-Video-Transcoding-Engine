@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
+find_package(Protobuf CONFIG REQUIRED)
+find_package(gRPC CONFIG REQUIRED)
 
 # Shared code: linked by the tests now, and by the CLI and workers later.
 add_library(transcoder_core
@@ -21,6 +23,37 @@ add_library(transcoder_core
 target_include_directories(transcoder_core PUBLIC src)
 target_link_libraries(transcoder_core PUBLIC Threads::Threads)
 target_compile_options(transcoder_core PRIVATE -Wall -Wextra -Wpedantic)
+
+# Generate C++ from the message definitions: *.pb.* holds the messages, and
+# *.grpc.pb.* the client and server classes.
+set(PROTO_FILE ${CMAKE_CURRENT_SOURCE_DIR}/proto/coordinator.proto)
+set(GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+file(MAKE_DIRECTORY ${GENERATED_DIR})
+add_custom_command(
+  OUTPUT
+    ${GENERATED_DIR}/coordinator.pb.cc ${GENERATED_DIR}/coordinator.pb.h
+    ${GENERATED_DIR}/coordinator.grpc.pb.cc ${GENERATED_DIR}/coordinator.grpc.pb.h
+  COMMAND protobuf::protoc
+    --proto_path=${CMAKE_CURRENT_SOURCE_DIR}/proto
+    --cpp_out=${GENERATED_DIR}
+    --grpc_out=${GENERATED_DIR}
+    --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin>
+    ${PROTO_FILE}
+  DEPENDS ${PROTO_FILE}
+)
+add_library(coordinator_proto
+  ${GENERATED_DIR}/coordinator.pb.cc
+  ${GENERATED_DIR}/coordinator.grpc.pb.cc
+)
+# SYSTEM: do not show warnings from generated code.
+target_include_directories(coordinator_proto SYSTEM PUBLIC ${GENERATED_DIR})
+target_link_libraries(coordinator_proto PUBLIC gRPC::grpc++ protobuf::libprotobuf)
+
+# The coordinator's network side. Separate, so that the command-line program does not
+# need gRPC.
+add_library(coordinator_service src/coordinator/coordinator_service.cpp)
+target_compile_options(coordinator_service PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(coordinator_service PUBLIC transcoder_core coordinator_proto)
 
 # The command-line program.
 add_executable(transcoder src/main.cpp)
@@ -57,6 +90,8 @@ if(BUILD_TESTING)
   add_component_test(merger_test 60)
   add_component_test(pipeline_test 60)
   add_component_test(task_manager_test 10)
+  add_component_test(coordinator_service_test 30)
+  target_link_libraries(coordinator_service_test PRIVATE coordinator_service)
 
   # This test runs the real program, so it needs to know where it is.
   add_component_test(cli_test 60)

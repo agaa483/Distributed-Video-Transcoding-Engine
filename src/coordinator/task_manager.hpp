@@ -26,6 +26,8 @@ public:
     TaskManager(const std::vector<std::string>& segments,
                 const std::vector<std::optional<int>>& qualities, int worker_count);
 
+    int worker_count() const { return worker_count_; }
+
     // Marks the worker's next task as running and returns it. Returns nothing if
     // the worker has no tasks left, or if any task has failed.
     std::optional<Task> request_task(int worker);

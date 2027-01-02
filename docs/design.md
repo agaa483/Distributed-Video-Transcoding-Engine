@@ -480,7 +480,7 @@ time is spent transcoding, which is the part Phase 2 shares between workers.
 
 # Phase 2: Distributed processing
 
-**Status:** In progress. Component 7 is implemented; 8-11 are designed.
+**Status:** In progress. Components 7 and 8 are implemented; 9-11 are planned.
 
 ## Overview
 
@@ -708,7 +708,7 @@ between threads, finds no problems in the real version.
 
 ## Component 8: Messages and coordinator service
 
-**Status:** Designed, not implemented.
+**Status:** Implemented. Tested on macOS, not yet on Linux.
 **Code:** `proto/coordinator.proto`, `src/coordinator/coordinator_service`
 
 ### What it's for
@@ -787,18 +787,26 @@ program, for example inside a container.
 
 ### Example
 
-Two workers and two tasks. This is the planned exchange, to be replaced with real
-output once it is built:
+Two workers and two tasks. This is real output, with the coordinator's side and the
+workers' side running as two separate programs:
 
 ```text
- worker A   Register             → worker_id 0
- worker A   RequestTask(0)       → wait                  B has not registered yet
- worker B   Register             → worker_id 1
- worker A   RequestTask(0)       → task 0
- worker B   RequestTask(1)       → task 1
- worker A   ReportResult(0, 0)   → ok
- worker A   RequestTask(0)       → finished
+ worker A   Register             -> worker_id 0
+ worker A   RequestTask(0)       -> wait                   B has not registered yet
+ worker B   Register             -> worker_id 1
+ worker A   RequestTask(0)       -> task 0: source/segment_000000.mp4
+                                         to 360p/segment_000000.mp4
+ worker B   RequestTask(1)       -> task 1: source/segment_000001.mp4
+                                         to 360p/segment_000001.mp4
+ worker A   ReportResult(0, 0)   -> ok
+ worker A   RequestTask(0)       -> finished
+ worker B   ReportResult(1, 0)   -> error: worker 1 is not running task 0
+ worker B   ReportResult(1, 1)   -> ok
+ worker B   RequestTask(1)       -> finished
 ```
+
+`ReportResult(1, 0)` was wrong on purpose. The worker got a clear error, and the
+coordinator carried on.
 
 ### Decisions
 
@@ -815,11 +823,20 @@ output once it is built:
 
 - If fewer workers start than expected, the others wait forever.
 - If more workers start than expected, the extra ones are refused with an error.
-- An invalid request, such as an unknown worker ID, gets an error reply. An exception
-  must never leave the service, because it could bring down the coordinator.
+- An invalid request, such as an unknown worker ID, gets a reply that says what was
+  wrong. Without that, gRPC would catch the exception and reply "unknown error".
 - If the reply to `RequestTask` is lost, the task stays in `running` although no worker
   has it. Phase 4 adds recovery.
 - Nothing is encrypted or authenticated, so anyone who can reach the port can take
   tasks or report false results. It must stay on a private network.
 
-<!-- In my own words (component 8): -->
+### Tests
+
+Every test starts a real server on this computer and calls it over the network:
+registering, waiting, task contents, refusing extra workers, invalid requests,
+failures, and 4 workers at once sharing 100 tasks.
+
+### In my own words
+
+Component 8 lets the worker communicate with the list of tasks. The worker asks for a
+task and reports when it's done, and component 8 reads or updates the list for it.
