@@ -480,7 +480,7 @@ time is spent transcoding, which is the part Phase 2 shares between workers.
 
 # Phase 2: Distributed processing
 
-**Status:** Designed, not implemented.
+**Status:** In progress. Component 7 is implemented; 8-11 are designed.
 
 ## Overview
 
@@ -599,3 +599,109 @@ waiting -> running -> done
   container gets a fixed number of cores.
 - Connections are not encrypted or authenticated, so they must stay on a private
   network.
+
+## Component 7: Task manager
+
+**Status:** Implemented. Tested on macOS, not yet on Linux.
+**Code:** `src/coordinator/task_manager`
+
+### What it's for
+
+The list of transcodes that need doing, kept in the coordinator's memory. It decides
+which task a worker gets, records what happened to it, and knows when the job is over.
+It contains no networking: component 8 connects it to the workers.
+
+### Chart
+
+```text
+ worker threads in the coordinator                     main thread
+
+ request_task(worker) ───┐                         wait_until_finished()
+ report_success(...)  ───┼──→ ┌─────────┐                   │
+ report_failure(...)  ───┘    │  MUTEX  │                sleeping
+                              ├─────────┤                   │
+                              │  tasks  │ ── "finished" ──→ wakes up
+                              └─────────┘
+```
+
+Each task moves through these states:
+
+```text
+            request_task          report_success
+ [waiting] ─────────────→ [running] ──────────→ [done]
+                              │
+                              └───────────────→ [failed]
+                                report_failure
+```
+
+Round-robin means task `i` belongs to worker `i % worker_count`:
+
+```text
+ task      0    1    2    3    4    5
+ worker    0    1    0    1    0    1        with 2 workers
+```
+
+The mutex is a lock that one thread can hold at a time. Every function takes it first,
+because reading and then changing the table has to happen as one step. Without it, two
+requests for the same worker can overlap:
+
+```text
+ thread 1                          thread 2
+ reads: task 2 is waiting
+                                   reads: task 2 is waiting
+ sets task 2 to running
+                                   sets task 2 to running   ← handed out twice
+```
+
+Different workers never compete for the same task, because round-robin gives each its
+own. They still share the counters that decide when the job is finished, so they need
+the lock as well.
+
+### Example
+
+3 segments at 2 qualities, with 2 workers:
+
+```text
+request_task(0)      -> task 0: c0 at 720p
+request_task(1)      -> task 1: c1 at 720p
+report_success(0, 0)
+request_task(0)      -> task 2: c2 at 720p
+report_success(1, 1)
+request_task(1)      -> task 3: c0 at 360p
+report_success(0, 2)
+request_task(0)      -> task 4: c1 at 360p
+report_success(1, 3)
+request_task(1)      -> task 5: c2 at 360p
+report_success(0, 4)
+request_task(0)      -> nothing
+report_success(1, 5)
+wait_until_finished() -> no error
+```
+
+### Decisions
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| Find a worker's next task by stepping through the table | One queue per worker | No second data structure to keep in step. Looking through a few hundred rows is instant compared with a transcode. |
+| One mutex around everything | One lock per task | Every operation is short, and some need to see the whole table. |
+| Sleep on a condition variable until finished | Check in a loop | A loop wastes CPU, or reacts late if it sleeps between checks. |
+| After a failure, hand out no new tasks but let running ones end | Stop at once | Workers may still be writing files that the coordinator would delete. |
+| Reject a report from the wrong worker, or for a task that is not running | Ignore it | It means there is a bug, so it should be noticed. Phase 4 has to revisit this, because late reports become normal once tasks are reassigned. |
+
+### What can go wrong
+
+- A worker that never reports leaves its task in `running`, so `wait_until_finished`
+  never returns. Phase 4 adds recovery.
+- A worker gets nothing once its own tasks are taken, even if another worker still has
+  many waiting. Phase 3 addresses this.
+- It does not check that a worker asks for only one task at a time. The worker program
+  does that.
+
+### Tests
+
+Round-robin order, finishing, waiting for the last task, failures, invalid reports, and
+8 threads competing for 10,000 tasks. With the lock removed from `request_task`, that
+last test failed 10 out of 10 times. ThreadSanitizer, which detects unsafe sharing
+between threads, finds no problems in the real version.
+
+<!-- In my own words (component 7): -->

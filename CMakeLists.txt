@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 # Shared code: linked by the tests now, and by the CLI and workers later.
 add_library(transcoder_core
   src/process/process_runner.cpp
@@ -14,8 +16,10 @@ add_library(transcoder_core
   src/media/segmenter.cpp
   src/media/merger.cpp
   src/pipeline/pipeline.cpp
+  src/coordinator/task_manager.cpp
 )
 target_include_directories(transcoder_core PUBLIC src)
+target_link_libraries(transcoder_core PUBLIC Threads::Threads)
 target_compile_options(transcoder_core PRIVATE -Wall -Wextra -Wpedantic)
 
 # The command-line program.
@@ -52,6 +56,7 @@ if(BUILD_TESTING)
   add_component_test(segmenter_test 60)
   add_component_test(merger_test 60)
   add_component_test(pipeline_test 60)
+  add_component_test(task_manager_test 10)
 
   # This test runs the real program, so it needs to know where it is.
   add_component_test(cli_test 60)
