@@ -571,7 +571,7 @@ waiting -> running -> done
 |---|---|---|
 | Workers ask for work (pull) | Coordinator sends work (push) | The coordinator does not have to connect to workers, and a busy worker simply does not ask. |
 | Segments are in a folder shared by all programs; messages carry file names | Send video data over gRPC | Much simpler. Every worker must be able to reach the folder. File transfer could be added later without changing the task manager. |
-| Round-robin: task `i` belongs to worker `i mod N` | First free worker takes the next task | This is the baseline for Phase 3. The coordinator must know the number of workers, so it waits for all of them to register first. |
+| Round-robin: task `i` belongs to worker `i mod N` | First free worker takes the next task | This is the baseline for Phase 3. The coordinator must be told the number of workers in advance. |
 | Order tasks by quality: all segments at 1080p, then all at 720p, and so on | Order by segment: segment 0 at every quality, then segment 1 | With 4 qualities and 4 workers, ordering by segment would give one worker every 1080p task and another every 360p task. That would make round-robin look worse than it is, and the Phase 3 comparison unfair. |
 | One task at a time per worker | Several at once | FFmpeg already uses several cores, and `run_process` is not yet safe to call from several threads. |
 | One video per run | A server that is always on | Less to build, and enough for benchmarking. |
@@ -705,3 +705,121 @@ last test failed 10 out of 10 times. ThreadSanitizer, which detects unsafe shari
 between threads, finds no problems in the real version.
 
 <!-- In my own words (component 7): -->
+
+## Component 8: Messages and coordinator service
+
+**Status:** Designed, not implemented.
+**Code:** `proto/coordinator.proto`, `src/coordinator/coordinator_service`
+
+### What it's for
+
+Lets workers use the task manager over the network. The task manager only works inside
+the coordinator's process, and workers are separate programs, possibly on other
+machines. This component defines the messages they exchange and answers them.
+
+### Chart
+
+gRPC lets one program call a function in another. Protocol Buffers defines what is
+sent and turns it into bytes:
+
+```text
+ WORKER PROCESS                                COORDINATOR PROCESS
+
+ calls RequestTask(worker_id = 0)
+        │
+        ▼
+ ┌─────────────┐                               ┌─────────────────────┐
+ │ client stub │ ──── request as bytes ──────→ │ gRPC server         │
+ │ (generated) │                               │ picks a thread      │
+ │             │                               └──────────┬──────────┘
+ │             │                                          ▼
+ │             │                               ┌─────────────────────┐
+ │             │                               │ coordinator service │ ← component 8
+ │             │                               └──────────┬──────────┘
+ │             │                                          ▼
+ │             │                               ┌─────────────────────┐
+ │             │                               │ task manager        │ ← component 7
+ │             │                               └──────────┬──────────┘
+ │             │ ←──── reply as bytes ────────────────────┘
+ └──────┬──────┘
+        ▼
+ gets "c0 at 720p"
+```
+
+The messages are described once, in a `.proto` file. A tool called `protoc` generates
+the C++ code for both sides from it, so they always agree on the format:
+
+```text
+                        ┌──→ C++ message classes   (both programs)
+ coordinator.proto ─────┼──→ client stub           (worker)
+              protoc    └──→ server base class     (coordinator)
+```
+
+### The three calls
+
+```text
+ worker                                     coordinator
+
+ Register()            ───────────────────→ next free worker ID
+                       ←── worker_id = 0 ──
+
+ RequestTask(0)        ───────────────────→ have all workers registered?
+                       ←── wait ───────────    no:  try again shortly
+                       ←── task ───────────    yes: a task for worker 0
+                       ←── finished ───────    yes, but nothing is left: exit
+
+ ReportResult(0, ...)  ───────────────────→ report_success or report_failure
+                       ←── ok ─────────────
+```
+
+What a task message contains:
+
+| Field | Example | Used for |
+|---|---|---|
+| `task_id` | `3` | Reporting the result |
+| `input_file` | `source/segment_000000.mp4` | What to read, relative to the shared folder |
+| `output_file` | `360p/segment_000000.mp4` | Where to write the result |
+| `quality` | `360`, or not set | Resizing |
+| `codec`, `crf`, `preset` | `libx264`, `23`, `medium` | Encoder settings |
+
+File names are relative because the shared folder can be at a different path for each
+program, for example inside a container.
+
+### Example
+
+Two workers and two tasks. This is the planned exchange, to be replaced with real
+output once it is built:
+
+```text
+ worker A   Register             → worker_id 0
+ worker A   RequestTask(0)       → wait                  B has not registered yet
+ worker B   Register             → worker_id 1
+ worker A   RequestTask(0)       → task 0
+ worker B   RequestTask(1)       → task 1
+ worker A   ReportResult(0, 0)   → ok
+ worker A   RequestTask(0)       → finished
+```
+
+### Decisions
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| gRPC with Protocol Buffers | JSON over HTTP, or raw sockets | The message format is checked at compile time, and the networking code is generated. Costs a large dependency. |
+| Synchronous server: each call runs on its own thread | Asynchronous server | Much simpler, and fast enough for a few workers making short calls. The task manager is already thread-safe. |
+| Answer "wait" and let the worker ask again | Keep the call open until there is work | Simpler for both sides. Costs a short delay at the start. |
+| Hand out no tasks until every expected worker has registered | Start with the first worker | All workers start together, so benchmarks are fair, and a missing worker is noticed immediately. |
+| Send the encoder settings with every task | Configure each worker | Segments can only be joined if all of them used the same settings. |
+| The service only translates between messages and the task manager | Put scheduling in the service | Scheduling can be tested without a network, and Phase 3 can change it without touching the messages. |
+
+### What can go wrong
+
+- If fewer workers start than expected, the others wait forever.
+- If more workers start than expected, the extra ones are refused with an error.
+- An invalid request, such as an unknown worker ID, gets an error reply. An exception
+  must never leave the service, because it could bring down the coordinator.
+- If the reply to `RequestTask` is lost, the task stays in `running` although no worker
+  has it. Phase 4 adds recovery.
+- Nothing is encrypted or authenticated, so anyone who can reach the port can take
+  tasks or report false results. It must stay on a private network.
+
+<!-- In my own words (component 8): -->
